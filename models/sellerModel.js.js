@@ -6,7 +6,7 @@ const sellerSchema = new mongoose.Schema(
     businessPhone: {
       type: String,
       unique: true,
-      sparse: true, // Zaroori hai taaki email OTP step par null duplicate error na aaye
+      sparse: true,
       trim: true,
     },
     password: {
@@ -96,6 +96,8 @@ const sellerSchema = new mongoose.Schema(
     compatibilityScores: {
       australia: { type: Number, default: 0 },
       usa: { type: Number, default: 0 },
+      europe: { type: Number, default: 0 },
+      asia: { type: Number, default: 0 },
     },
 
     // PLAN DETAILS

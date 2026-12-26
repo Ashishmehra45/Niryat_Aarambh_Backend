@@ -258,7 +258,7 @@ exports.completeRegistration = async (req, res) => {
 
     // 6. Safely Parse Checklist & Scores
     let parsedChecklists = {};
-    let parsedScores = { australia: 0, usa: 0 };
+    let parsedScores = { australia: 0, usa: 0, europe: 0, asia: 0 };
 
     if (exportChecklists) {
       try {

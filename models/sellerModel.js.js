@@ -1,125 +1,139 @@
 const mongoose = require("mongoose");
 
-const sellerSchema = new mongoose.Schema({
-  // LOGIN CREDENTIALS
-  businessPhone: {
-    type: String,
-    required: [true, "Business phone number is required"],
-    unique: true,
-    trim: true
-  },
-  password: {
-    type: String,
-    required: [true, "Password is required"],
-    minlength: [6, "Password must be at least 6 characters long"]
-  },
+const sellerSchema = new mongoose.Schema(
+  {
+    // LOGIN CREDENTIALS
+    businessPhone: {
+      type: String,
+      unique: true,
+      sparse: true, // Zaroori hai taaki email OTP step par null duplicate error na aaye
+      trim: true,
+    },
+    password: {
+      type: String,
+      minlength: [6, "Password must be at least 6 characters long"],
+    },
 
-  // USER CONNECTION 
-  userId: {
-    type: mongoose.Schema.Types.ObjectId,
-    ref: "User",
-    unique: true,
-    sparse: true // Yeh zaroori hai! Taki jab tak userId na ho, tab tak null values duplicate error na dein
-  },
+    // EMAIL OTP VERIFICATION (SendGrid)
+    emailOtp: {
+      type: String,
+      default: null,
+    },
+    emailOtpExpiry: {
+      type: Date,
+      default: null,
+    },
+    isEmailVerified: {
+      type: Boolean,
+      default: false,
+    },
 
-  // BUSINESS DETAILS
-  businessName: {
-    type: String,
-    trim: true
-  },
+    // USER CONNECTION
+    userId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      unique: true,
+      sparse: true,
+    },
 
-  ownerName: {
-    type: String,
-    trim: true
-  },
+    // BUSINESS DETAILS
+    businessName: {
+      type: String,
+      trim: true,
+    },
+    ownerName: {
+      type: String,
+      trim: true,
+    },
+    businessEmail: {
+      type: String,
+      required: [true, "Business email is required"],
+      trim: true,
+      lowercase: true,
+      unique: true,
+    },
+    country: {
+      type: String,
+    },
+    state: {
+      type: String,
+    },
+    city: {
+      type: String,
+    },
+    address: {
+      type: String,
+    },
+    companyDescription: {
+      type: String,
+    },
+    gstNumber: {
+      type: String,
+      trim: true,
+    },
+    exportLicense: {
+      type: String,
+      trim: true,
+    },
+    website: {
+      type: String,
+      trim: true,
+    },
 
-  businessEmail: {
-   type: String,
-   trim: true,
-   lowercase: true,
-   unique: true,
-   sparse: true
-  },
+    // IMAGES
+    profileImage: {
+      type: String,
+    },
+    coverImage: {
+      type: String,
+    },
 
-  country: {
-    type: String
-  },
+    // EXPORT READINESS CHECKLIST & SCORES
+    exportChecklists: {
+      type: Object,
+      default: {},
+    },
+    compatibilityScores: {
+      australia: { type: Number, default: 0 },
+      usa: { type: Number, default: 0 },
+    },
 
-  state: {
-    type: String
-  },
+    // PLAN DETAILS
+    currentPlan: {
+      type: String,
+      enum: ["Free", "Basic", "Premium"],
+      default: "Free",
+    },
 
-  city: {
-    type: String
-  },
+    // VERIFIED BADGE
+    verifiedBadge: {
+      type: Boolean,
+      default: false,
+    },
 
-  address: {
-    type: String
-  },
+    // SEARCH PRIORITY
+    searchPriority: {
+      type: Number,
+      default: 1,
+    },
 
-  companyDescription: {
-    type: String
-  },
+    // ACCOUNT STATUS
+    isBlocked: {
+      type: Boolean,
+      default: false,
+    },
 
-  gstNumber: {
-    type: String,
-    trim: true
+    // SUBSCRIPTION STATUS
+    subscriptionStatus: {
+      type: String,
+      enum: ["active", "expired", "cancelled"],
+      default: "active",
+    },
   },
-
-  exportLicense: {
-    type: String,
-    trim: true
-  },
-
-  website: {
-    type: String,
-    trim: true
-  },
-
-  // IMAGES
-  profileImage: {
-    type: String
-  },
-
-  coverImage: {
-    type: String
-  },
-
-  // PLAN DETAILS
-  currentPlan: {
-    type: String,
-    enum: ["Free", "Basic", "Premium"], 
-    default: "Free"
-  },
-
-  // VERIFIED BADGE
-  verifiedBadge: {
-    type: Boolean,
-    default: false
-  },
-
-  // SEARCH PRIORITY
-  searchPriority: {
-    type: Number,
-    default: 1
-  },
-
-  // ACCOUNT STATUS
-  isBlocked: {
-    type: Boolean,
-    default: false
-  },
-
-  // SUBSCRIPTION STATUS
-  subscriptionStatus: {
-    type: String,
-    enum: ["active", "expired", "cancelled"],
-    default: "active"
+  {
+    timestamps: true,
   }
-
-}, {
-  timestamps: true // Isse createdAt aur updatedAt apne aap manage ho jayenge
-});
+);
 
 const Seller = mongoose.model("Seller", sellerSchema);
 

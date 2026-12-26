@@ -2,116 +2,144 @@ const Seller = require("../../models/sellerModel.js");
 const otpGenerator = require("otp-generator");
 const cloudinary = require("../../services/cloudinary");
 const Product = require("../../models/Product");
-const bcrypt = require("bcryptjs"); // 🔥 Password secure karne ke liye
+const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const Inquiry = require("../../models/Inquiry");
+const sgMail = require("@sendgrid/mail");
 
 const fs = require("fs");
 const path = require("path");
-const twilio = require("twilio");
-// const jwt = require("jsonwebtoken");
 
 // SAFE INITIALIZATION
-if (!process.env.TWILIO_ACCOUNT_SID) {
+if (!process.env.SENDGRID_API_KEY) {
   require("dotenv").config({
     path: require("path").resolve(__dirname, "../../.env"),
   });
 }
 
-// 1. Send OTP (Using Twilio & otp-generator)
-exports.sendOtp = async (req, res) => {
+sgMail.setApiKey(process.env.SENDGRID_API_KEY);
+
+// ==========================================
+// 1. SEND EMAIL OTP (SendGrid + Zoho Verified Sender)
+// ==========================================
+exports.sendEmailOtp = async (req, res) => {
   try {
-    let { businessPhone } = req.body;
+    let { businessEmail } = req.body;
 
-    if (!businessPhone) {
-      return res.status(400).json({ error: "Phone number is required" });
+    if (!businessEmail) {
+      return res.status(400).json({ error: "Business email is required." });
     }
 
-    // 🔥 FIX 1: Convert to string safely to prevent server crash if frontend sends a Number
-    businessPhone = String(businessPhone).trim();
+    businessEmail = String(businessEmail).trim().toLowerCase();
 
-    // Check and add country code
-    if (!businessPhone.startsWith("+")) {
-      businessPhone = `+91${businessPhone}`;
+    // Check agar ye email already fully registered hai
+    let seller = await Seller.findOne({ businessEmail });
+    if (seller && seller.password) {
+      return res.status(400).json({
+        error: "This email is already registered. Please login instead.",
+      });
     }
 
-    // OTP Generate (4 digit numeric)
-    const generatedOtp = otpGenerator.generate(4, {
-      digits: true, // Safe keeping
+    // 6-digit numeric OTP
+    const generatedOtp = otpGenerator.generate(6, {
+      digits: true,
       upperCaseAlphabets: false,
-      specialChars: false,
       lowerCaseAlphabets: false,
+      specialChars: false,
     });
 
     const expiryTime = new Date(Date.now() + 5 * 60 * 1000); // 5 mins expiry
 
-    // DB me save ya update karein
-    let seller = await Seller.findOne({ businessPhone });
+    // DB mein save ya update karo
     if (!seller) {
       seller = new Seller({
-        businessPhone,
-        otp: generatedOtp,
-        otpExpiry: expiryTime,
+        businessEmail,
+        emailOtp: generatedOtp,
+        emailOtpExpiry: expiryTime,
+        isEmailVerified: false,
       });
     } else {
-      seller.otp = generatedOtp;
-      seller.otpExpiry = expiryTime;
+      seller.emailOtp = generatedOtp;
+      seller.emailOtpExpiry = expiryTime;
+      seller.isEmailVerified = false;
     }
+
     await seller.save();
 
-    // 🔥 FIX 2: Twilio uses a factory function, not a constructor (removed 'new')
-    const client = twilio(
-      process.env.TWILIO_ACCOUNT_SID,
-      process.env.TWILIO_AUTH_TOKEN,
-    );
+    // SendGrid se OTP mail bhejo
+    const msg = {
+      to: businessEmail,
+      from: {
+        email: process.env.SENDER_EMAIL, // Tera SendGrid-verified Zoho Mail
+        name: "Transparent Trade Exchange",
+      },
+      subject: "Your Email Verification OTP - Transparent Trade Exchange",
+      html: `
+        <div style="font-family: Arial, sans-serif; padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; max-width: 520px; margin: auto;">
+          <h2 style="color: #1f5f67; margin-top: 0;">Verify Your Business Email</h2>
+          <p style="color: #334155; font-size: 14px;">Use the OTP below to verify your email and continue your exporter registration:</p>
+          <div style="background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 8px; padding: 16px; text-align: center; font-size: 30px; font-weight: bold; letter-spacing: 8px; color: #0f172a; margin: 20px 0;">
+            ${generatedOtp}
+          </div>
+          <p style="color: #64748b; font-size: 12px;">This OTP is valid for 5 minutes. Do not share it with anyone.</p>
+        </div>
+      `,
+    };
 
-    // Twilio se message bhejein
-    await client.messages.create({
-      body: `Niryat Aarambh: Your verification code is ${generatedOtp}. It is valid for 5 minutes.`,
-      from: process.env.TWILIO_PHONE_NUMBER,
-      to: businessPhone,
+    await sgMail.send(msg);
+
+    res.status(200).json({
+      success: true,
+      message: "OTP sent successfully to your email!",
     });
-
-    res.status(200).json({ message: "OTP sent successfully via Twilio." });
   } catch (error) {
-    console.error("Twilio Error Details:", error);
-    res.status(500).json({ error: error.message || "Failed to send OTP." });
+    console.error("SendGrid OTP Error:", error.response?.body || error);
+    res.status(500).json({
+      error: "Failed to send OTP email. Please check your email and try again.",
+    });
   }
 };
 
-// 2. Verify OTP
-exports.verifyOtp = async (req, res) => {
+// ==========================================
+// 2. VERIFY EMAIL OTP
+// ==========================================
+exports.verifyEmailOtp = async (req, res) => {
   try {
-    let { businessPhone, otp } = req.body;
+    let { businessEmail, otp } = req.body;
 
-    if (!businessPhone || !otp) {
-      return res
-        .status(400)
-        .json({ error: "Phone number and OTP are required" });
+    if (!businessEmail || !otp) {
+      return res.status(400).json({ error: "Email and OTP are required." });
     }
 
-    if (!businessPhone.startsWith("+")) {
-      businessPhone = `+91${businessPhone}`;
+    businessEmail = String(businessEmail).trim().toLowerCase();
+    otp = String(otp).trim();
+
+    const seller = await Seller.findOne({ businessEmail });
+    if (!seller) {
+      return res.status(404).json({ error: "No OTP request found for this email." });
     }
 
-    const seller = await Seller.findOne({ businessPhone });
-    if (!seller) return res.status(404).json({ error: "User not found." });
-
-    if (seller.otp !== otp)
+    if (seller.emailOtp !== otp) {
       return res.status(400).json({ error: "Invalid OTP." });
-    if (seller.otpExpiry < new Date())
-      return res.status(400).json({ error: "OTP expired." });
+    }
 
-    seller.isPhoneVerified = true;
-    seller.otp = null;
-    seller.otpExpiry = null;
+    if (seller.emailOtpExpiry < new Date()) {
+      return res.status(400).json({ error: "OTP expired. Please request a new one." });
+    }
+
+    seller.isEmailVerified = true;
+    seller.emailOtp = null;
+    seller.emailOtpExpiry = null;
     await seller.save();
 
-    res
-      .status(200)
-      .json({ message: "Phone verified successfully!", sellerId: seller._id });
+    res.status(200).json({
+      success: true,
+      message: "Email verified successfully!",
+      sellerId: seller._id,
+    });
   } catch (error) {
-    res.status(500).json({ error: "Server error during verification." });
+    console.error("Verify Email OTP Error:", error);
+    res.status(500).json({ error: "Server error during email verification." });
   }
 };
 
@@ -135,55 +163,71 @@ const uploadToCloudinary = async (file) => {
   }
 };
 
+// ==========================================
+// 3. COMPLETE REGISTRATION (After Email Verification + Checklist)
+// ==========================================
 exports.completeRegistration = async (req, res) => {
   try {
-    console.log("Body:", req.body);
-    console.log("Files:", req.files);
-
-    let { businessPhone, businessEmail, password, ...otherData } = req.body;
+    let {
+      businessPhone,
+      businessEmail,
+      password,
+      exportChecklists,
+      compatibilityScores,
+      ...otherData
+    } = req.body;
 
     // 1. Basic Validations
-    if (!businessPhone) {
-      return res
-        .status(400)
-        .json({ error: "Business Phone is missing in request!" });
+    if (!businessEmail) {
+      return res.status(400).json({ error: "Business Email is required!" });
     }
-    if (!password) {
+    if (!businessPhone) {
+      return res.status(400).json({ error: "Business Phone is missing in request!" });
+    }
+    if (!password || password.length < 6) {
       return res
         .status(400)
-        .json({ error: "Password is required for registration!" });
+        .json({ error: "Password must be at least 6 characters long!" });
     }
 
+    businessEmail = String(businessEmail).trim().toLowerCase();
     businessPhone = String(businessPhone).trim();
     if (!businessPhone.startsWith("+")) {
       businessPhone = `+91${businessPhone}`;
     }
 
-    // 2. Check if Seller already exists with this Phone
-    const phoneExists = await Seller.findOne({ businessPhone });
-    if (phoneExists) {
+    // 2. Check if Email was verified via OTP
+    const seller = await Seller.findOne({ businessEmail });
+    if (!seller || !seller.isEmailVerified) {
       return res.status(400).json({
-        error: "This phone number is already registered. Please login instead.",
+        error: "Please verify your email with OTP before registering.",
       });
     }
 
-    // 3. Check if Email is already used by ANOTHER user
-    if (businessEmail) {
-      const emailExists = await Seller.findOne({ businessEmail });
-      if (emailExists) {
-        return res.status(400).json({
-          error: "This Email is already registered with another account.",
-        });
-      }
+    if (seller.password) {
+      return res.status(400).json({
+        error: "This email is already registered. Please login instead.",
+      });
     }
 
-    // 🔥 4. Hash the Password (Security First!)
+    // 3. Check if Phone is already used by ANOTHER account
+    const phoneExists = await Seller.findOne({
+      businessPhone,
+      _id: { $ne: seller._id },
+    });
+    if (phoneExists) {
+      return res.status(400).json({
+        error: "This phone number is already registered with another account.",
+      });
+    }
+
+    // 4. Hash Password
     const salt = await bcrypt.genSalt(10);
     const hashedPassword = await bcrypt.hash(password, salt);
 
     // 5. Handle Image Uploads
-    let profileImageUrl = null;
-    let coverImageUrl = null;
+    let profileImageUrl = seller.profileImage || null;
+    let coverImageUrl = seller.coverImage || null;
 
     if (req.files?.profileImage) {
       profileImageUrl = await uploadToCloudinary(req.files.profileImage[0]);
@@ -192,30 +236,49 @@ exports.completeRegistration = async (req, res) => {
       coverImageUrl = await uploadToCloudinary(req.files.coverImage[0]);
     }
 
-    // 6. Create NEW Seller in Database
-    const newSeller = new Seller({
-      businessPhone: businessPhone,
-      businessEmail: businessEmail,
-      password: hashedPassword, // Save hashed password
+    // 6. Safely Parse Checklist & Scores
+    let parsedChecklists = {};
+    let parsedScores = { australia: 0, usa: 0 };
+
+    if (exportChecklists) {
+      try {
+        parsedChecklists = JSON.parse(exportChecklists);
+      } catch (err) {
+        console.error("Checklist JSON parse error:", err);
+      }
+    }
+    if (compatibilityScores) {
+      try {
+        parsedScores = JSON.parse(compatibilityScores);
+      } catch (err) {
+        console.error("Scores JSON parse error:", err);
+      }
+    }
+
+    // 7. Update Verified Seller Record
+    Object.assign(seller, {
+      businessPhone,
+      password: hashedPassword,
       profileImage: profileImageUrl,
       coverImage: coverImageUrl,
+      exportChecklists: parsedChecklists,
+      compatibilityScores: parsedScores,
       ...otherData,
     });
 
-    await newSeller.save();
+    await seller.save();
 
-    // 7. Generate JWT Token so user auto-logs in after registration
-    const token = jwt.sign({ id: newSeller._id }, process.env.JWT_SECRET, {
+    // 8. Generate JWT Token
+    const token = jwt.sign({ id: seller._id }, process.env.JWT_SECRET, {
       expiresIn: "7d",
     });
 
-    // Security: Response mein password mat bhejo
-    newSeller.password = undefined;
+    seller.password = undefined;
 
     res.status(201).json({
       message: "Registration successful!",
-      seller: newSeller,
-      token: token, // 🔥 Frontend ko direct token de diya
+      seller,
+      token,
     });
   } catch (error) {
     console.error("Registration Error:", error);
@@ -223,9 +286,11 @@ exports.completeRegistration = async (req, res) => {
   }
 };
 
+// ==========================================
+// 4. SELLER LOGIN
+// ==========================================
 exports.login = async (req, res) => {
   try {
-    // Frontend se email (ya phone) aur password aayega
     let { email, password } = req.body;
 
     if (!email || !password) {
@@ -236,52 +301,42 @@ exports.login = async (req, res) => {
 
     email = String(email).trim().toLowerCase();
 
-    // 1. FIND SELLER (Email ya BusinessPhone dono se login allow karne ke liye)
-    // Agar user ne phone number daala hai (with or without +91)
     let phoneQuery = email;
     if (!phoneQuery.startsWith("+") && !isNaN(phoneQuery)) {
       phoneQuery = `+91${phoneQuery}`;
     }
 
-    // Database mein check karo ki kya Email ya Phone match karta hai
     const seller = await Seller.findOne({
       $or: [{ businessEmail: email }, { businessPhone: phoneQuery }],
     });
 
-    if (!seller) {
+    if (!seller || !seller.password) {
       return res
         .status(404)
-        .json({ error: "Account not found. Please register first." });
+        .json({ error: "Account not found. Please complete registration first." });
     }
 
-    // 2. VERIFY PASSWORD
-    // Database mein save hashed password ko user ke daale hue password se compare karo
     const isMatch = await bcrypt.compare(password, seller.password);
-
     if (!isMatch) {
       return res.status(400).json({ error: "Invalid email or password." });
     }
 
-    // Account block toh nahi hai, ye bhi check kar lo (Optional but good practice)
     if (seller.isBlocked) {
       return res
         .status(403)
         .json({ error: "Your account has been blocked by Admin." });
     }
 
-    // 3. GENERATE TOKEN
     const token = jwt.sign({ id: seller._id }, process.env.JWT_SECRET, {
       expiresIn: "7d",
     });
 
-    // Security: Response mein password mat bhejo
     seller.password = undefined;
 
-    // 4. SEND RESPONSE
     res.status(200).json({
       message: "Login successful!",
-      seller: seller,
-      token: token,
+      seller,
+      token,
     });
   } catch (error) {
     console.error("Login Error:", error);
@@ -289,7 +344,9 @@ exports.login = async (req, res) => {
   }
 };
 
-// 4. Update Subscription Plan
+// ==========================================
+// 5. UPDATE SUBSCRIPTION PLAN
+// ==========================================
 exports.updatePlan = async (req, res) => {
   try {
     const { sellerId, planName } = req.body;
@@ -297,7 +354,7 @@ exports.updatePlan = async (req, res) => {
     const seller = await Seller.findByIdAndUpdate(
       sellerId,
       { currentPlan: planName },
-      { new: true },
+      { new: true }
     );
 
     res.status(200).json({ message: `Plan updated to ${planName}`, seller });
@@ -306,11 +363,11 @@ exports.updatePlan = async (req, res) => {
   }
 };
 
+// ==========================================
+// 6. ADD PRODUCT
+// ==========================================
 exports.addProduct = async (req, res) => {
   try {
-    console.log("Product Body:", req.body);
-    console.log("Product Files:", req.files);
-
     const {
       sellerId,
       productName,
@@ -320,10 +377,9 @@ exports.addProduct = async (req, res) => {
       moq,
       moqUnit,
       description,
-      timelineData, // Frontend se aayi hui JSON string
+      timelineData,
     } = req.body;
 
-    // 1. Basic Validation
     if (!sellerId) {
       return res.status(400).json({ error: "Seller ID is required." });
     }
@@ -333,18 +389,15 @@ exports.addProduct = async (req, res) => {
       return res.status(404).json({ error: "Seller not found in database." });
     }
 
-    // 2. Timeline Data Parse & Filter Karo 🔥
     let parsedTimeline = [];
     if (timelineData) {
       try {
         const rawTimeline = JSON.parse(timelineData);
-
-        // NAYA LOGIC: Sirf wahi steps aage jayenge jisme user ne kuch type kiya hai
         parsedTimeline = rawTimeline.filter(
           (step) =>
             step.title?.trim() !== "" ||
             step.date?.trim() !== "" ||
-            step.description?.trim() !== "",
+            step.description?.trim() !== ""
         );
       } catch (err) {
         console.error("Error parsing timeline data:", err);
@@ -352,22 +405,16 @@ exports.addProduct = async (req, res) => {
       }
     }
 
-    // 3. Handle Multiple Image Uploads
     let mainImageUrl = null;
 
     if (req.files && req.files.length > 0) {
       for (const file of req.files) {
-        // Main product image
         if (file.fieldname === "productImage") {
           mainImageUrl = await uploadToCloudinary(file);
-        }
-
-        // Timeline images
-        else if (file.fieldname.startsWith("timelineImage_")) {
+        } else if (file.fieldname.startsWith("timelineImage_")) {
           const index = parseInt(file.fieldname.split("_")[1]);
           const timelinePicUrl = await uploadToCloudinary(file);
 
-          // Image ka URL array me tabhi set karo agar wo valid step ho
           if (parsedTimeline[index]) {
             parsedTimeline[index].timelineImage = timelinePicUrl;
           }
@@ -379,12 +426,8 @@ exports.addProduct = async (req, res) => {
       return res.status(400).json({ error: "Product main image is required." });
     }
 
-    // Console me check kar ki final timeline kya bani
-    console.log("🔥 Final Timeline to Save:", parsedTimeline);
-
-    // 4. Save to Database
     const newProduct = new Product({
-      sellerId: sellerId,
+      sellerId,
       companyName: seller.businessName,
       productName,
       category,
@@ -394,7 +437,7 @@ exports.addProduct = async (req, res) => {
       moqUnit,
       description,
       productImage: mainImageUrl,
-      productTimeline: parsedTimeline, // Valid timeline yahan attach hogi
+      productTimeline: parsedTimeline,
       verifiedExporter: "Verified",
       gstVerified: "Verified",
     });
@@ -411,25 +454,29 @@ exports.addProduct = async (req, res) => {
   }
 };
 
-// Fetch Seller's Products
+// ==========================================
+// 7. FETCH SELLER'S PRODUCTS
+// ==========================================
 exports.getMyProducts = async (req, res) => {
   try {
-    // 🔥 Middleware se aayi hui ID use karo (Security Proof)
     const sellerId = req.user.id;
 
-    const products = await Product.find({ sellerId: sellerId }).sort({
+    const products = await Product.find({ sellerId }).sort({
       createdAt: -1,
     });
 
     res.status(200).json({
       success: true,
-      products: products,
+      products,
     });
   } catch (error) {
     res.status(500).json({ error: "Server error." });
   }
 };
 
+// ==========================================
+// 8. LOGOUT
+// ==========================================
 exports.logout = (req, res) => {
   res.clearCookie("token", {
     httpOnly: true,
@@ -439,15 +486,16 @@ exports.logout = (req, res) => {
   res.status(200).json({ message: "Logged out successfully!" });
 };
 
+// ==========================================
+// 9. GET SELLER INQUIRIES
+// ==========================================
 exports.getSellerInquiries = async (req, res) => {
   try {
-    // authMiddleware se seller ki ID aayegi
-    const sellerId = req.user.id; 
+    const sellerId = req.user.id;
 
-    // Inquiries fetch karo aur sath me product ka naam aur image bhi le aao
     const inquiries = await Inquiry.find({ sellerId })
-      .populate("productId", "productName productImage") // Product details merge ho jayengi
-      .sort({ createdAt: -1 }); // Sabse nayi inquiry sabse upar
+      .populate("productId", "productName productImage")
+      .sort({ createdAt: -1 });
 
     res.status(200).json({ success: true, inquiries });
   } catch (error) {
@@ -456,13 +504,15 @@ exports.getSellerInquiries = async (req, res) => {
   }
 };
 
-// 3. (Optional) Update Inquiry Status (Unread -> Read/Replied)
+// ==========================================
+// 10. UPDATE INQUIRY STATUS
+// ==========================================
 exports.updateInquiryStatus = async (req, res) => {
   try {
     const { status } = req.body;
     const updatedInquiry = await Inquiry.findByIdAndUpdate(
-      req.params.id, 
-      { status }, 
+      req.params.id,
+      { status },
       { new: true }
     );
     res.status(200).json({ success: true, inquiry: updatedInquiry });
@@ -471,58 +521,63 @@ exports.updateInquiryStatus = async (req, res) => {
   }
 };
 
-// 🔥 NAYA CONTROLLER: Update Product Logic
+// ==========================================
+// 11. UPDATE PRODUCT
+// ==========================================
 exports.updateProduct = async (req, res) => {
   try {
     const productId = req.params.id;
-    const { sellerId, productName, category, price, unit, moq, moqUnit, description, timelineData } = req.body;
+    const {
+      productName,
+      category,
+      price,
+      unit,
+      moq,
+      moqUnit,
+      description,
+      timelineData,
+    } = req.body;
 
-    // Check if product exists
     const existingProduct = await Product.findById(productId);
     if (!existingProduct) {
       return res.status(404).json({ error: "Product not found." });
     }
 
-    // 1. Timeline Parse and Format Data (with Mongoose validation failsafe)
     let parsedTimeline = [];
     if (timelineData) {
       const rawTimeline = JSON.parse(timelineData);
-      
-      // Filter out empty steps and keep existing images safely
       parsedTimeline = rawTimeline
-        .filter((step) => step.title?.trim() !== "" || step.date?.trim() !== "" || step.description?.trim() !== "")
+        .filter(
+          (step) =>
+            step.title?.trim() !== "" ||
+            step.date?.trim() !== "" ||
+            step.description?.trim() !== ""
+        )
         .map((step) => ({
-          date: step.date || "N/A",               // Mongoose strict mode failsafe
+          date: step.date || "N/A",
           title: step.title || "N/A",
           description: step.description || "N/A",
-          timelineImage: step.existingImage || "" // Purani image wapas set kardo
+          timelineImage: step.existingImage || "",
         }));
     }
 
-    // 2. Handle Image Uploads (Main Image + Timeline Images)
-    let updatedMainImage = existingProduct.productImage; // Default to old image
+    let updatedMainImage = existingProduct.productImage;
 
     if (req.files && req.files.length > 0) {
       for (const file of req.files) {
-        
-        // Agar nayi main product image aayi hai
         if (file.fieldname === "productImage") {
           updatedMainImage = await uploadToCloudinary(file);
-        } 
-        
-        // Agar nayi timeline image aayi hai
-        else if (file.fieldname.startsWith("timelineImage_")) {
+        } else if (file.fieldname.startsWith("timelineImage_")) {
           const index = parseInt(file.fieldname.split("_")[1]);
           const newTimelinePicUrl = await uploadToCloudinary(file);
-          
+
           if (parsedTimeline[index]) {
-            parsedTimeline[index].timelineImage = newTimelinePicUrl; // Nayi image set karo
+            parsedTimeline[index].timelineImage = newTimelinePicUrl;
           }
         }
       }
     }
 
-    // 3. Update Database
     existingProduct.productName = productName;
     existingProduct.category = category;
     existingProduct.price = price;
@@ -531,11 +586,14 @@ exports.updateProduct = async (req, res) => {
     existingProduct.moqUnit = moqUnit;
     existingProduct.description = description;
     existingProduct.productImage = updatedMainImage;
-    existingProduct.productTimeline = parsedTimeline; // 🔥 Updated Timeline Save
+    existingProduct.productTimeline = parsedTimeline;
 
     await existingProduct.save();
 
-    res.status(200).json({ message: "Product updated successfully!", product: existingProduct });
+    res.status(200).json({
+      message: "Product updated successfully!",
+      product: existingProduct,
+    });
   } catch (error) {
     console.error("Update Product Error:", error);
     res.status(500).json({ error: "Failed to update product." });

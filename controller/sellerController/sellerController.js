@@ -6,6 +6,7 @@ const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const Inquiry = require("../../models/Inquiry");
 const sgMail = require("@sendgrid/mail");
+const Otp = require("../../models/Otp.model");
 
 const fs = require("fs");
 const path = require("path");
@@ -20,7 +21,7 @@ if (!process.env.SENDGRID_API_KEY) {
 sgMail.setApiKey(process.env.SENDGRID_API_KEY);
 
 // ==========================================
-// 1. SEND EMAIL OTP (SendGrid + Zoho Verified Sender)
+// 1. SEND EMAIL OTP (Uses Separate Otp Model)
 // ==========================================
 exports.sendEmailOtp = async (req, res) => {
   try {
@@ -32,9 +33,9 @@ exports.sendEmailOtp = async (req, res) => {
 
     businessEmail = String(businessEmail).trim().toLowerCase();
 
-    // Check agar ye email already fully registered hai
-    let seller = await Seller.findOne({ businessEmail });
-    if (seller && seller.password) {
+    // Check agar ye email already registered seller hai
+    const existingSeller = await Seller.findOne({ businessEmail });
+    if (existingSeller) {
       return res.status(400).json({
         error: "This email is already registered. Please login instead.",
       });
@@ -50,27 +51,23 @@ exports.sendEmailOtp = async (req, res) => {
 
     const expiryTime = new Date(Date.now() + 5 * 60 * 1000); // 5 mins expiry
 
-    // DB mein save ya update karo
-    if (!seller) {
-      seller = new Seller({
-        businessEmail,
-        emailOtp: generatedOtp,
-        emailOtpExpiry: expiryTime,
-        isEmailVerified: false,
-      });
-    } else {
-      seller.emailOtp = generatedOtp;
-      seller.emailOtpExpiry = expiryTime;
-      seller.isEmailVerified = false;
-    }
-
-    await seller.save();
+    // Otp collection mein save/update karo (Seller collection ko touch nahi karega)
+    await Otp.findOneAndUpdate(
+      { email: businessEmail },
+      {
+        otp: generatedOtp,
+        expiresAt: expiryTime,
+        isVerified: false,
+        createdAt: new Date(), // TTL timer reset
+      },
+      { upsert: true, new: true }
+    );
 
     // SendGrid se OTP mail bhejo
     const msg = {
       to: businessEmail,
       from: {
-        email: process.env.SENDER_EMAIL, // Tera SendGrid-verified Zoho Mail
+        email: process.env.SENDER_EMAIL,
         name: "Transparent Trade Exchange",
       },
       subject: "Your Email Verification OTP - Transparent Trade Exchange",
@@ -114,28 +111,30 @@ exports.verifyEmailOtp = async (req, res) => {
     businessEmail = String(businessEmail).trim().toLowerCase();
     otp = String(otp).trim();
 
-    const seller = await Seller.findOne({ businessEmail });
-    if (!seller) {
-      return res.status(404).json({ error: "No OTP request found for this email." });
+    const otpRecord = await Otp.findOne({ email: businessEmail });
+    if (!otpRecord) {
+      return res
+        .status(404)
+        .json({ error: "OTP expired or not found. Please request a new one." });
     }
 
-    if (seller.emailOtp !== otp) {
+    if (otpRecord.otp !== otp) {
       return res.status(400).json({ error: "Invalid OTP." });
     }
 
-    if (seller.emailOtpExpiry < new Date()) {
-      return res.status(400).json({ error: "OTP expired. Please request a new one." });
+    if (otpRecord.expiresAt < new Date()) {
+      return res
+        .status(400)
+        .json({ error: "OTP expired. Please request a new one." });
     }
 
-    seller.isEmailVerified = true;
-    seller.emailOtp = null;
-    seller.emailOtpExpiry = null;
-    await seller.save();
+    otpRecord.isVerified = true;
+    otpRecord.otp = null;
+    await otpRecord.save();
 
     res.status(200).json({
       success: true,
       message: "Email verified successfully!",
-      sellerId: seller._id,
     });
   } catch (error) {
     console.error("Verify Email OTP Error:", error);
@@ -182,7 +181,9 @@ exports.completeRegistration = async (req, res) => {
       return res.status(400).json({ error: "Business Email is required!" });
     }
     if (!businessPhone) {
-      return res.status(400).json({ error: "Business Phone is missing in request!" });
+      return res
+        .status(400)
+        .json({ error: "Business Phone is missing in request!" });
     }
     if (!password || password.length < 6) {
       return res
@@ -196,28 +197,25 @@ exports.completeRegistration = async (req, res) => {
       businessPhone = `+91${businessPhone}`;
     }
 
-    // 2. Check if Email was verified via OTP
-    const seller = await Seller.findOne({ businessEmail });
-    if (!seller || !seller.isEmailVerified) {
+    // 2. Check if Email was verified via Otp collection
+    const otpRecord = await Otp.findOne({
+      email: businessEmail,
+      isVerified: true,
+    });
+    if (!otpRecord) {
       return res.status(400).json({
         error: "Please verify your email with OTP before registering.",
       });
     }
 
-    if (seller.password) {
-      return res.status(400).json({
-        error: "This email is already registered. Please login instead.",
-      });
-    }
-
-    // 3. Check if Phone is already used by ANOTHER account
-    const phoneExists = await Seller.findOne({
-      businessPhone,
-      _id: { $ne: seller._id },
+    // 3. Check if Email or Phone already exists in Seller collection
+    const existingSeller = await Seller.findOne({
+      $or: [{ businessEmail }, { businessPhone }],
     });
-    if (phoneExists) {
+    if (existingSeller) {
       return res.status(400).json({
-        error: "This phone number is already registered with another account.",
+        error:
+          "This email or phone number is already registered. Please login instead.",
       });
     }
 
@@ -226,8 +224,8 @@ exports.completeRegistration = async (req, res) => {
     const hashedPassword = await bcrypt.hash(password, salt);
 
     // 5. Handle Image Uploads
-    let profileImageUrl = seller.profileImage || null;
-    let coverImageUrl = seller.coverImage || null;
+    let profileImageUrl = null;
+    let coverImageUrl = null;
 
     if (req.files?.profileImage) {
       profileImageUrl = await uploadToCloudinary(req.files.profileImage[0]);
@@ -255,10 +253,12 @@ exports.completeRegistration = async (req, res) => {
       }
     }
 
-    // 7. Update Verified Seller Record
-    Object.assign(seller, {
+    // 7. Create New Complete Seller Record
+    const newSeller = new Seller({
+      businessEmail,
       businessPhone,
       password: hashedPassword,
+      isEmailVerified: true,
       profileImage: profileImageUrl,
       coverImage: coverImageUrl,
       exportChecklists: parsedChecklists,
@@ -266,18 +266,21 @@ exports.completeRegistration = async (req, res) => {
       ...otherData,
     });
 
-    await seller.save();
+    await newSeller.save();
 
-    // 8. Generate JWT Token
-    const token = jwt.sign({ id: seller._id }, process.env.JWT_SECRET, {
+    // 8. Delete verified OTP record after successful registration
+    await Otp.deleteOne({ _id: otpRecord._id });
+
+    // 9. Generate JWT Token
+    const token = jwt.sign({ id: newSeller._id }, process.env.JWT_SECRET, {
       expiresIn: "7d",
     });
 
-    seller.password = undefined;
+    newSeller.password = undefined;
 
     res.status(201).json({
       message: "Registration successful!",
-      seller,
+      seller: newSeller,
       token,
     });
   } catch (error) {
@@ -311,9 +314,9 @@ exports.login = async (req, res) => {
     });
 
     if (!seller || !seller.password) {
-      return res
-        .status(404)
-        .json({ error: "Account not found. Please complete registration first." });
+      return res.status(404).json({
+        error: "Account not found. Please complete registration first.",
+      });
     }
 
     const isMatch = await bcrypt.compare(password, seller.password);

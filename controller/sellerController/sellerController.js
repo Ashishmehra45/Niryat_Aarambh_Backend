@@ -33,12 +33,17 @@ exports.sendEmailOtp = async (req, res) => {
 
     businessEmail = String(businessEmail).trim().toLowerCase();
 
-    // Check agar ye email already registered seller hai
+    // Sirf FULLY registered seller (jisme password set ho) ko block karo
     const existingSeller = await Seller.findOne({ businessEmail });
-    if (existingSeller) {
+    if (existingSeller && existingSeller.password) {
       return res.status(400).json({
         error: "This email is already registered. Please login instead.",
       });
+    }
+
+    // Agar purana aadha-adhura record (bina password) pada hai toh usko saaf kar do
+    if (existingSeller && !existingSeller.password) {
+      await Seller.deleteOne({ _id: existingSeller._id });
     }
 
     // 6-digit numeric OTP
@@ -208,9 +213,12 @@ exports.completeRegistration = async (req, res) => {
       });
     }
 
-    // 3. Check if Email or Phone already exists in Seller collection
+    // 3. Check if Email or Phone already exists (sirf completed accounts check karo)
     const existingSeller = await Seller.findOne({
-      $or: [{ businessEmail }, { businessPhone }],
+      $and: [
+        { $or: [{ businessEmail }, { businessPhone }] },
+        { password: { $exists: true, $nin: [null, ""] } },
+      ],
     });
     if (existingSeller) {
       return res.status(400).json({
@@ -218,6 +226,20 @@ exports.completeRegistration = async (req, res) => {
           "This email or phone number is already registered. Please login instead.",
       });
     }
+
+    // Purane incomplete (bina password) records saaf kar do taaki duplicate key error na aaye
+    await Seller.deleteMany({
+      $and: [
+        { $or: [{ businessEmail }, { businessPhone }] },
+        {
+          $or: [
+            { password: { $exists: false } },
+            { password: null },
+            { password: "" },
+          ],
+        },
+      ],
+    });
 
     // 4. Hash Password
     const salt = await bcrypt.genSalt(10);
